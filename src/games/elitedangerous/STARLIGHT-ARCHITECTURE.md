@@ -15,8 +15,8 @@ colour must match that star. Everything below serves that.
 ## 1. What the game gives us
 
 - **Forward lighting** reads two directional lights from the `GlobalViewData`
-  constant buffer (b1, 5368 bytes): `gDirectionalLightDir[2]` at byte 4656,
-  `gDirectionalLightColour[2]` at 4688, plus `gAtmosphereDirectionalLightColour`
+  constant buffer (b1, 5352 bytes): `gDirectionalLightDir[2]` at byte 4640,
+  `gDirectionalLightColour[2]` at 4672, plus `gAtmosphereDirectionalLightColour`
   at 416 for the sky. Light 0 is the star; light 1 is normally a fixed, dim,
   bluish fill light, not a second star (its direction never moves).
 - **Deferred/clustered lighting** (ships, terrain, planets, rings) reads a

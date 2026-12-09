@@ -22,7 +22,7 @@ cbuffer cb2 : register(b2)
 
 cbuffer cb1 : register(b1)
 {
-  float4 cb1[276];
+  float4 cb1[275];
 }
 
 
@@ -53,7 +53,7 @@ void main(
   r0.w = dot(r0.xyz, r0.xyz);
   r0.w = rsqrt(r0.w);
   r0.xyz = r0.xyz * r0.www;
-  r1.xyz = -cb1[275].xyz + v1.xyz;
+  r1.xyz = -cb1[274].xyz + v1.xyz;
   r0.w = dot(r1.xyz, r1.xyz);
   r0.w = rsqrt(r0.w);
   r1.xyz = r1.xyz * r0.www;

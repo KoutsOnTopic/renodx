@@ -64,7 +64,7 @@ namespace layout {
 constexpr uint64_t kLocalStars = 1280;       // gLocalStarDirectionSize1..3: 3 x float4 (xyz direction, w size)
 constexpr uint64_t kLocalStarInfo = 1328;    // gLocalStarAdditionalInfo: float4 (x falloff exponent, y magnitude offset)
 constexpr uint64_t kBodyRadius = 2016;       // gStellarBodyRadius: float, the drawn body's radius (render units)
-constexpr uint64_t kCameraPos = 4400;        // gCameraPos: float3
+constexpr uint64_t kCameraPos = 4384;        // gCameraPos: float3
 constexpr uint64_t kObjectToLighting = 144;  // b0 cb0[9..11]: gObjectToLightingMatrices rows
 }  // namespace layout
 

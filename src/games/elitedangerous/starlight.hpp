@@ -3,11 +3,11 @@
  *
  * WHERE THE DATA LIVES (from Win64/EffectsBinary, all 976 effects agree):
  *
- * b1 = GlobalViewData, one fixed layout for every shader (5368 bytes):
+ * b1 = GlobalViewData, one fixed layout for every shader (5352 bytes):
  *   gStellarBodyPosition        float3      byte 2004  (c125.yzw)  per-draw
- *   gLightingToClipMatrixT      float4[4]   byte 4320  (c270..c273)
- *   gDirectionalLightDir        float4[2]   byte 4656  (c291, c292)
- *   gDirectionalLightColour     float4[2]   byte 4688  (c293, c294)
+ *   gLightingToClipMatrixT      float4[4]   byte 4304  (c269..c272)
+ *   gDirectionalLightDir        float4[2]   byte 4640  (c290, c291)
+ *   gDirectionalLightColour     float4[2]   byte 4672  (c292, c293)
  *   Forward shaders light with  dot(N, -dir[i]) * colour[i]  for i = 0, 1:
  *   the engine natively lights binary systems with two stars.
  *
@@ -17,7 +17,7 @@
  * g_CullingBuffer_DirectionalLight: raw (ByteAddress) buffer read by the
  * clustered/deferred lighting that lights ships, stations, terrain and
  * planet surfaces. One 48-byte record per directional light, count in
- * g_numDirectionalLights (b1 c245.y):
+ * g_numDirectionalLights (b1 c244.y):
  *   +0  float3 colour   (shaders multiply by 1/pi)
  *   +16 float3 direction (camera space)
  *   Records are recognised by their colour: a bit-exact copy of a b1 light
@@ -81,13 +81,17 @@
 namespace elitedangerous::starlight {
 
 // ---- layout ----------------------------------------------------------------
+// Read from the game's shader archives (ed_starlight_layout.py). The 9 Dec 2026
+// game update removed one float4 before g_numDirectionalLights: everything
+// from there on moved down 16 bytes, and the size check then rejected every
+// buffer, so no light was ever found. After a game update, re-run the tool.
 namespace gvd {
-constexpr uint64_t kSize = 5368;                // struct size; ByteWidth rounds up
+constexpr uint64_t kSize = 5352;                // struct size; ByteWidth rounds up
 constexpr uint64_t kMaxSize = kSize + 1024;     // tolerance for padding/versions
 constexpr uint64_t kBodyPosition = 2004;        // float3
-constexpr uint64_t kLightingToClipT = 4320;     // 4 x float4
-constexpr uint64_t kLightDir = 4656;            // 2 x float4
-constexpr uint64_t kLightColour = 4688;         // 2 x float4
+constexpr uint64_t kLightingToClipT = 4304;     // 4 x float4
+constexpr uint64_t kLightDir = 4640;            // 2 x float4
+constexpr uint64_t kLightColour = 4672;         // 2 x float4
 constexpr uint64_t kAtmosphereLightColour = 416;  // float4
 }  // namespace gvd
 namespace light_list {
@@ -146,7 +150,7 @@ struct StarShader {
 inline const std::unordered_map<uint32_t, StarShader> kStarShaders = {
     {0xB0ED86B7, {StarFx::Surface, 16}},  // ps_StarOpaqueNoise_Forward0_0_0_0  gStarArtistColour
     {0x7AE10FE9, {StarFx::Surface, 16}},  // ps_StarOpaqueNoise_Forward0_0_0_1
-    {0xB7275333, {StarFx::Hotspot, 16}},  // ps_SunHotspotQuad_Forward0_0_0     gStarArtistColour
+    {0x4DDB27E8, {StarFx::Hotspot, 16}},  // ps_SunHotspotQuad_Forward0_0_0     gStarArtistColour
     {0xDC21D860, {StarFx::Corona, 16}},   // ps_SunBillboardGlow_Forward0_0     gCoronaArtistColour
     {0xF1CBC91F, {StarFx::Corona, 16}},   // ps_SunBillboardGlow_Forward0_1
     {0x509F27CB, {StarFx::Flare, 4}},     // ps_SunLensFlareBillboard_Forward0_0 gStarLensFlareColour

@@ -114,7 +114,7 @@ float StarDrawFactor(uint32_t crc) {
 #define STARLIGHT_OBSERVERS                                                              \
   StarlightObserveShader(0xB0ED86B7), /* StarOpaqueNoise (surface) */                    \
       StarlightObserveShader(0x7AE10FE9), /* StarOpaqueNoise (surface) */                \
-      StarlightObserveShader(0xB7275333), /* SunHotspotQuad */                           \
+      StarlightObserveShader(0x4DDB27E8), /* SunHotspotQuad */                           \
       StarlightObserveShader(0xDC21D860), /* SunBillboardGlow (corona) */                \
       StarlightObserveShader(0xF1CBC91F), /* SunBillboardGlow (corona) */                \
       StarlightObserveShader(0x509F27CB), /* SunLensFlareBillboard */                    \
