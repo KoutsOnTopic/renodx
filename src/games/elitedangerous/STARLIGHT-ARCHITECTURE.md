@@ -149,6 +149,38 @@ stars get the default. A heuristic that compared hues of measured vs
 constant was tried and removed: explicit per-class rules are predictable.
 All per-class keys share one prefix lookup (`FindByClass`).
 
+**Hue per class** (`<Class>.hue = degrees`, `ClassHueFor`, `RotateHue`): turns
+the goal's HSV hue, keeping its HSV saturation and value, after the vanilla
+fallback, so it works for every source. **Hue compression**
+(`<Class>.hue_compress = 0–1`, `<Class>.hue_center = degrees`): before the
+turn, each tint's hue is pulled that fraction of the way to the centre, so the
+class's stars move closer together in hue; the centre defaults to the hue of
+the class table colour (`ClassHueCenter`). Why: B colours span ~203° (pale,
+near cyan) to ~248° (violet), and one turn fixed one end while spoiling the
+other (`B.hue = -7` made the pale ones teal). **Saturation ceiling**
+(`<Class>.max_saturation`, in `ClassSaturationFor`): the mirror of
+`min_saturation`, applied after it so it wins if they cross; it leaves tints up
+to `kMaxSaturationKnee` (0.15) below the ceiling alone and bends richer ones
+towards it with a tanh, so stars keep their order of richness. Why: the violet
+B stars sit near HSV 0.97, where Rec.709 blue itself reads purple. All of
+these are read by both builds, so tuned values ship. **Class tuning panel (dev
+build only)**: a row per class named in the ini (`class_order`, first
+appearance) with sliders for Hue (±180°), Centre (0–360°), Compress (0–100 %),
+Saturation (0–400 %, the `.saturation` multiplier), Min sat and Max sat (HSV
+at slider 100), a swatch of the class table colour after them, and the classes
+lighting you marked. Reset puts a row's keys back to "unchanged" (Centre stays;
+it does nothing at Compress 0) and marks only the keys that differed. A slider change sets
+`class_tuned_now` for one frame, which makes `UpdateApplied` apply the new goal
+at once instead of rolling, so its effect can be judged. Changes are saved
+automatically as soon as no slider is held (a drag when let go, a typed value
+when entered, a Reset at once): the ini is rewritten with only the changed
+keys (`class_tuned_keys`) replaced in place, keeping comments, the rest
+appended under a single heading, through a temporary file. Why: an earlier
+manual Save button lost an hour of tuning when the game was closed without
+pressing it (15 Nov). A failed write keeps the keys, shows a warning in the
+panel, and is retried on the next slider change, not every frame. The game
+folder's ini is the one edited: copy it into the repo to ship the values.
+
 **B stars** (`B.min_saturation = 0.75`, `ClassSaturationFor`). B designer
 colours run from violet (hue ~248°) to a pale sky blue (204–227°). At slider
 100 the pale ones came out at HSV saturation 0.29–0.55, while the game's own
@@ -164,6 +196,25 @@ light changes with distance, and the tint would follow it); keep each star's
 hue; B only, as an ini key. The multiplier is part of the goal saturation, so
 hand-overs roll it over like any tint (§7). It applies in Class Table mode (dev build) too
 (the placeholder table B lifts ×8.2 to the same 0.75).
+
+**The v0.1.4 colour grade** (owner, 15 Nov, set with the class tuning panel
+against Horizons screenshots; the values are the "Set with the dev build's
+class tuning sliders" block of the ini, which carries no comments by the
+owner's choice, so the reasons live here):
+- **A and F turn far** (`A.hue = 130`, `F.hue = 171`) on purpose. The game
+  draws them orange to yellow-green (recorded glow hues ~19–26°, surface
+  ~67–103°), far from how their temperatures look; the turns bring them in
+  line. Side effect: glow-based and surface-based colours of the same star
+  land ~75° apart after the turn (A ~156° vs ~233°), so a star whose source
+  changes with distance can look different near and far.
+- **B**: `B.hue` back to 0 with `B.hue_compress = 0.21` towards the table
+  hue, replacing the earlier `B.hue = -7` that pushed the pale ones teal.
+- **Pinned classes**: keys fall back by prefix (`FindByClass`), so MS took
+  M's tuning, AeBe took A's and SupermassiveBlackHole would take S's. Each has
+  its own neutral `.hue = 0` and `.hue_compress = 0` (AeBe also
+  `.saturation = 1.0`, its value before A was tuned). Only those keys are
+  pinned: setting min/max saturation on M, A or S would still reach them, and
+  TTS still inherits any key T sets that TTS does not.
 
 **The Y/T band beats the journal label** (`PolicyClass`): a star whose
 surface signature lies in the band gets the Y policy even if the journal

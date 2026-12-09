@@ -61,6 +61,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -425,6 +426,21 @@ inline std::map<std::string, StarSource> class_policy;
 inline std::map<std::string, float> class_saturation;  // class -> extra chroma multiplier ("<class>.saturation = 1.5")
 inline std::map<std::string, float> class_min_saturation;  // class -> lowest HSV saturation of the tint at Saturation 100 ("<class>.min_saturation = 0.75")
 inline std::map<std::string, bool> class_exact;        // class -> policy only on an exact learned match ("<class>.match = exact")
+inline std::map<std::string, float> class_hue;         // class -> hue shift of its tint in degrees ("<class>.hue = -10")
+inline std::map<std::string, float> class_hue_center;    // class -> hue its tints are pulled towards ("<class>.hue_center = 225")
+inline std::map<std::string, float> class_hue_compress;  // class -> fraction of the way they are pulled, 0-1 ("<class>.hue_compress = 0.5")
+inline std::map<std::string, float> class_max_saturation;  // class -> ceiling on the tint's HSV saturation at Saturation 100 ("<class>.max_saturation = 0.8")
+// Every class named in renodx-starlight.ini, in the order it first appears:
+// the rows of the dev build's class tuning panel.
+inline std::vector<std::string> class_order;
+// Dev build class tuning: the ini keys ("K.hue", "K.max_saturation") changed with
+// the sliders since the last load or save, and whether a slider moved this
+// frame (UpdateApplied then applies the new goal at once instead of rolling).
+inline std::set<std::string> class_tuned_keys;
+inline bool class_tuned_now = false;
+// The last automatic save of class_tuned_keys failed: shown in the panel, and
+// not retried every frame (that would spam the log) until a slider moves again.
+inline bool class_save_failed = false;
 inline std::map<std::string, std::string> learned;    // signature -> class
 // Paths, never narrow strings: path::string() converts to the system code
 // page and throws when the game folder has a character it cannot represent
@@ -512,9 +528,31 @@ inline void LoadTables() {
     }
   };
   std::map<std::string, StarSource> policy;
-  std::map<std::string, float> saturation, min_saturation;
+  std::map<std::string, float> saturation, min_saturation, max_saturation, hue, hue_center, hue_compress;
   std::map<std::string, bool> exact;
+  std::vector<std::string> order;
   parse(table_path, [&](const std::string& k, const std::string& v) {
+    if (const std::string cls = k.substr(0, k.find('.')); std::find(order.begin(), order.end(), cls) == order.end()) {
+      order.push_back(cls);
+    }
+    if (k.size() > 4 && k.compare(k.size() - 4, 4, ".hue") == 0) {
+      std::istringstream f(v);
+      float x;
+      if ((f >> x) && std::isfinite(x)) hue[k.substr(0, k.size() - 4)] = std::remainder(x, 360.f);
+      return;
+    }
+    if (k.size() > 11 && k.compare(k.size() - 11, 11, ".hue_center") == 0) {
+      std::istringstream f(v);
+      float x;
+      if ((f >> x) && std::isfinite(x)) hue_center[k.substr(0, k.size() - 11)] = std::fmod(std::fmod(x, 360.f) + 360.f, 360.f);
+      return;
+    }
+    if (k.size() > 13 && k.compare(k.size() - 13, 13, ".hue_compress") == 0) {
+      std::istringstream f(v);
+      float x;
+      if ((f >> x) && x >= 0.f && x <= 1.f) hue_compress[k.substr(0, k.size() - 13)] = x;
+      return;
+    }
     if (k.size() > 6 && k.compare(k.size() - 6, 6, ".match") == 0) {
       exact[k.substr(0, k.size() - 6)] = v == "exact";
       return;
@@ -526,6 +564,12 @@ inline void LoadTables() {
       // below 1: at 1 the weakest channel lands exactly on zero, where float
       // rounding can push it under and Saturate's clamp would shift the hue
       if ((f >> x) && x >= 0.f && x < 1.f) min_saturation[k.substr(0, k.size() - 15)] = x;
+      return;
+    }
+    if (k.size() > 15 && k.compare(k.size() - 15, 15, ".max_saturation") == 0) {
+      std::istringstream f(v);
+      float x;
+      if ((f >> x) && x > 0.f && x <= 1.f) max_saturation[k.substr(0, k.size() - 15)] = x;
       return;
     }
     if (k.size() > 11 && k.compare(k.size() - 11, 11, ".saturation") == 0) {
@@ -552,7 +596,15 @@ inline void LoadTables() {
   class_policy = std::move(policy);
   class_saturation = std::move(saturation);
   class_min_saturation = std::move(min_saturation);
+  class_max_saturation = std::move(max_saturation);
   class_exact = std::move(exact);
+  class_hue = std::move(hue);
+  class_hue_center = std::move(hue_center);
+  class_hue_compress = std::move(hue_compress);
+  class_order = std::move(order);
+  class_tuned_keys.clear();  // a reload drops slider changes not written yet
+  class_save_failed = false;
+  class_tuned_now = true;    // and shows the file's values at once
   learned = std::move(sigs);
 }
 
@@ -676,9 +728,64 @@ inline float Hue(const Rgb& c) {
   h *= 60.f;
   return h < 0.f ? h + 360.f : h;
 }
+// c with its HSV hue turned by `degrees`; HSV saturation and value stay, so
+// only the hue of a tint moves ("<class>.hue").
+inline Rgb RotateHue(const Rgb& c, float degrees) {
+  const float mx = std::max({c.r, c.g, c.b}), mn = std::min({c.r, c.g, c.b}), d = mx - mn;
+  if (degrees == 0.f || !(d > 0.f)) return c;
+  const float h = std::fmod(std::fmod(Hue(c) + degrees, 360.f) + 360.f, 360.f) / 60.f;
+  const float f = h - std::floor(h), rise = mn + d * f, fall = mx - d * f;
+  switch (static_cast<int>(h) % 6) {
+    case 0:  return {mx, rise, mn};
+    case 1:  return {fall, mx, mn};
+    case 2:  return {mn, mx, rise};
+    case 3:  return {mn, fall, mx};
+    case 4:  return {rise, mn, mx};
+    default: return {mx, mn, fall};
+  }
+}
 inline float HueDistance(const Rgb& a, const Rgb& b) {
   const float d = std::abs(Hue(a) - Hue(b));
   return d > 180.f ? 360.f - d : d;
+}
+
+// "<class>.hue": degrees the class's tint is turned by, 0 if unset.
+inline float ClassHue(const std::string& cls) {
+  const float* hue = FindByClass(class_hue, cls);
+  return hue != nullptr ? *hue : 0.f;
+}
+
+// The hue a class's tints are pulled towards: "<class>.hue_center", else the
+// hue of the class's table colour (its typical colour). False when it has neither.
+inline bool ClassHueCenter(const std::string& cls, float* center) {
+  if (const float* set = FindByClass(class_hue_center, cls); set != nullptr) {
+    *center = *set;
+    return true;
+  }
+  const Rgb* table = LookupClassColour(cls);
+  if (table == nullptr || !(std::max({table->r, table->g, table->b}) > std::min({table->r, table->g, table->b}))) return false;
+  *center = Hue(*table);
+  return true;
+}
+
+// Degrees a tint of this colour is turned for its class. "<class>.hue_compress"
+// first pulls its hue that fraction of the way to the class's centre (0 = as
+// it is, 1 = every star of the class on the centre), then "<class>.hue" turns
+// the result. Each star keeps its own HSV saturation and brightness.
+// Why (15 Nov, owner): B designer colours run from about 203 deg (pale, close to
+// cyan) to 248 deg (violet, near the edge of the gamut). A single turn fixes one
+// end and spoils the other: B.hue = -7 made the violet ones blue and the pale
+// ones teal. Pulling both ends towards the middle fixes both.
+inline float ClassHueFor(const std::string& cls, const Rgb& colour) {
+  float degrees = ClassHue(cls);
+  const float* compress = FindByClass(class_hue_compress, cls);
+  const float mx = std::max({colour.r, colour.g, colour.b}), mn = std::min({colour.r, colour.g, colour.b});
+  float center;
+  // a grey or near-grey has no hue to pull (Hue would call it red)
+  if (compress != nullptr && mx - mn > 1e-4f * mx && ClassHueCenter(cls, &center)) {
+    degrees -= std::remainder(Hue(colour) - center, 360.f) * *compress;
+  }
+  return degrees;
 }
 
 // Policy for a class; unlearned classes get the default.
@@ -698,20 +805,38 @@ inline StarSource LookupPolicy(const std::string& cls) {
 // they looked duller than vanilla; the violet ones (0.70-0.86) were already
 // richer. A lower limit lifts the pale ones and leaves the violet ones alone,
 // where a plain "B.saturation" would have pushed both.
+// "<class>.max_saturation" is the matching ceiling, applied last (so it wins
+// over min_saturation if the two cross). It rounds off instead of clipping:
+// tints up to kMaxSaturationKnee below it stay as they are, richer ones bend
+// smoothly towards it, so stars of a class keep their order of richness.
+// Why (15 Nov, owner): the violet B stars sit at HSV saturation about 0.97,
+// where Rec.709 blue itself reads purple; held back from that edge they read
+// as a deeper blue.
+constexpr float kMaxSaturationKnee = 0.15f;
 inline float ClassSaturationFor(const std::string& cls, const Rgb& colour) {
   const float* sat = FindByClass(class_saturation, cls);
-  const float base = sat != nullptr ? *sat : 1.f;
+  float chroma = sat != nullptr ? *sat : 1.f;
   const float* min_sat = FindByClass(class_min_saturation, cls);
+  const float* max_sat = FindByClass(class_max_saturation, cls);
   const float mx = std::max({colour.r, colour.g, colour.b}), mn = std::min({colour.r, colour.g, colour.b});
   // clamped: float rounding can put a grey's luma one ulp outside [mn, mx]
   const float y = std::clamp(Luma(colour), mn, mx);
+  // Grey or near-grey has no hue to raise: a rounding-level spread would be
+  // amplified into a huge multiplier.
+  if ((min_sat == nullptr && max_sat == nullptr) || !(y > 0.f) || !(mx - mn > 1e-4f * mx)) return chroma;
   // Saturate(colour, s) moves each channel linearly away from y and keeps their
-  // order, so its HSV saturation is 1 - (y + (mn - y) s) / (y + (mx - y) s);
-  // solved for the s that gives min_sat. Grey or near-grey has no hue to raise:
-  // a rounding-level spread would be amplified into a huge multiplier.
-  if (min_sat == nullptr || !(y > 0.f) || !(mx - mn > 1e-4f * mx)) return base;
-  const float den = (1.f - *min_sat) * (mx - y) + (y - mn);
-  return std::max(base, *min_sat * y / den / kNaturalChroma);
+  // order, so its HSV saturation is 1 - (y + (mn - y) s) / (y + (mx - y) s)
+  // (1 once the weakest channel clamps at zero); chroma_for solves that for the
+  // class multiplier that gives a wanted HSV saturation (always under 1 here).
+  const auto chroma_for = [&](float hsv) { return hsv * y / ((1.f - hsv) * (mx - y) + (y - mn)) / kNaturalChroma; };
+  if (min_sat != nullptr) chroma = std::max(chroma, chroma_for(*min_sat));
+  if (max_sat != nullptr) {
+    const float s = chroma * kNaturalChroma;
+    const float hsv = 1.f - std::max(0.f, y + (mn - y) * s) / (y + (mx - y) * s);
+    const float knee = std::max(0.f, *max_sat - kMaxSaturationKnee), width = *max_sat - knee;
+    if (hsv > knee) chroma = std::min(chroma, chroma_for(knee + width * std::tanh((hsv - knee) / width)));
+  }
+  return chroma;
 }
 
 // The star's colour for "Star Colour" mode. The default is the star's own
@@ -872,6 +997,8 @@ inline void UpdateApplied(LightState& l, uint64_t arrival) {
   } else {
     return;
   }
+  // after the vanilla fallback, so "<class>.hue" turns a vanilla class's own light too
+  goal = Chromaticity(RotateHue(goal, ClassHueFor(PolicyClass(l), goal)));
   const float goal_sat = ClassSaturationFor(PolicyClass(l), goal);
 
   const bool recent = frame_index - l.applied_frame < kHandoverGapFrames;
@@ -892,8 +1019,10 @@ inline void UpdateApplied(LightState& l, uint64_t arrival) {
     } else {
       l.rolling = false;
     }
-  } else if (recent && stepped(goal, goal_sat)) {
-    start_roll();  // the same star with another goal (its class or policy changed)
+  } else if (recent && stepped(goal, goal_sat) && !class_tuned_now) {
+    // the same star with another goal (its class or policy changed); a class
+    // slider being dragged is shown at once, so its effect can be judged
+    start_roll();
   } else if (was_holding && l.rolling) {
     l.roll_start += now - l.applied_time;  // the same star back: resume the paused roll-over
   }
@@ -976,6 +1105,10 @@ inline Rgb RemapLight(const LightState& l, const Rgb& in, bool carry_filter = tr
     class_sat = l.applied_sat;
   } else if (l.known) {
     target = GoalColour(l, star);
+    if (target != nullptr) {
+      star = RotateHue(*target, ClassHueFor(PolicyClass(l), *target));
+      target = &star;
+    }
     // as UpdateApplied: a vanilla goal is the light's own colour
     class_sat = ClassSaturationFor(PolicyClass(l), target != nullptr ? *target : l.base_valid ? l.base_colour : in);
   }
@@ -1752,6 +1885,7 @@ inline void EndFrame() {
   if (experiment::Selected()) experiment::EndFrame(arrival_seq);
   experiment::selected_flag = experiment::Selected();
   for (auto& l : lights) UpdateApplied(l, arrival_seq);
+  class_tuned_now = false;
 
   for (int i = 0; i < 2 && config.probe_log != 0.f && transition_lines < kTransitionLogCap; ++i) {
     const LightState& l = experiment::ActiveLight(i);
@@ -2338,8 +2472,192 @@ inline std::vector<renodx::utils::settings::Setting*> Settings() {
           .value_type = SettingValueType::BUTTON,
           .label = "Reload tables",
           .section = "Starlight",
+          .tooltip = "Reads renodx-starlight.ini and renodx-starlight-signatures.ini again.",
           .on_change = [] { LoadTables(); },
       },
+#if RENODX_STARLIGHT_TEST_MODE  // dev build only: tuning the shipped class rules
+      new Setting{
+          .value_type = SettingValueType::CUSTOM,
+          .section = "Starlight",
+          .on_draw = [] {
+            if (!ImGui::CollapsingHeader("Class tuning (dev)")) return false;
+            ImGui::TextWrapped(
+                "Hue turns a class's tint (degrees). Compress pulls the hues of the class's stars that far "
+                "towards Centre (0%% = as they are, 100%% = all on Centre); Centre starts at the class's table "
+                "colour. Saturation is the class's chroma multiplier on top of the Saturation slider (100%% = "
+                "unchanged); Min and Max sat hold each star's tint between those HSV saturations at slider 100 "
+                "(0 and 1 = off; Max rounds off softly). Changes show at once and are written into "
+                "renodx-starlight.ini as soon as you let go of the slider.");
+            std::map<std::string, std::string> to_save;  // ini key -> value text, written after the lock
+            {
+              StateLock lock;
+              std::set<std::string> lighting;  // classes lighting a light now, highlighted below
+              for (int i = 0; i < 2; ++i) {
+                const LightState& l = experiment::ActiveLight(i);
+                if (l.known && !PolicyClass(l).empty()) lighting.insert(PolicyClass(l));
+              }
+              const auto mark = [](const std::string& key) {
+                class_tuned_keys.insert(key);
+                class_tuned_now = true;
+                class_save_failed = false;
+              };
+              // One slider cell for "<cls>.<field>": the class's value (its own key,
+              // a prefix fallback, else `unset`), shown times `scale`.
+              const auto knob = [&](const std::string& cls, const char* field, std::map<std::string, float>* values,
+                                    float unset, float scale, float lo, float hi, const char* format) {
+                ImGui::TableNextColumn();
+                const float* now = FindByClass(*values, cls);
+                float shown = (now != nullptr ? *now : unset) * scale;
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::SliderFloat((std::string("##") + field).c_str(), &shown, lo, hi, format, ImGuiSliderFlags_AlwaysClamp)) {
+                  (*values)[cls] = shown / scale;
+                  mark(cls + "." + field);
+                }
+              };
+              // Reset: back to "unchanged" where the class's value differs from it
+              // (no key at all already is unchanged), so untouched keys are not saved.
+              const auto reset = [&](const std::string& cls, const char* field, std::map<std::string, float>* values, float neutral) {
+                const float* now = FindByClass(*values, cls);
+                if (now != nullptr && *now != neutral) {
+                  (*values)[cls] = neutral;
+                  mark(cls + "." + field);
+                }
+              };
+              if (ImGui::BeginTable("##starlight_classes", 9, ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Class", ImGuiTableColumnFlags_WidthFixed, 150.f);
+                ImGui::TableSetupColumn("Hue");
+                ImGui::TableSetupColumn("Centre");
+                ImGui::TableSetupColumn("Compress");
+                ImGui::TableSetupColumn("Saturation");
+                ImGui::TableSetupColumn("Min sat");
+                ImGui::TableSetupColumn("Max sat");
+                ImGui::TableSetupColumn("Table colour", ImGuiTableColumnFlags_WidthFixed, 70.f);
+                ImGui::TableSetupColumn("##reset", ImGuiTableColumnFlags_WidthFixed, 50.f);
+                ImGui::TableHeadersRow();
+                for (const std::string& cls : class_order) {
+                  ImGui::PushID(cls.c_str());
+                  ImGui::TableNextRow();
+                  ImGui::TableNextColumn();
+                  const bool lit = lighting.contains(cls);
+                  const auto first = class_tuned_keys.lower_bound(cls + ".");
+                  const bool changed = first != class_tuned_keys.end() && first->starts_with(cls + ".");
+                  ImGui::Text("%s%s%s", cls.c_str(), changed ? " *" : "", lit ? "  (lighting you)" : "");
+                  float center = 0.f;
+                  ClassHueCenter(cls, &center);
+                  knob(cls, "hue", &class_hue, 0.f, 1.f, -180.f, 180.f, "%+.0f deg");
+                  knob(cls, "hue_center", &class_hue_center, center, 1.f, 0.f, 360.f, "%.0f deg");
+                  knob(cls, "hue_compress", &class_hue_compress, 0.f, 100.f, 0.f, 100.f, "%.0f%%");
+                  knob(cls, "saturation", &class_saturation, 1.f, 100.f, 0.f, 400.f, "%.0f%%");
+                  // min below 1 and max above 0: see LoadTables
+                  knob(cls, "min_saturation", &class_min_saturation, 0.f, 1.f, 0.f, 0.99f, "%.2f");
+                  knob(cls, "max_saturation", &class_max_saturation, 1.f, 1.f, 0.05f, 1.f, "%.2f");
+                  ImGui::TableNextColumn();
+                  // The class table colour after these settings and the Saturation
+                  // slider, display-encoded. Only "table" classes are lit with it;
+                  // others take the star's own colour, turned and scaled the same way
+                  // (Compress does not move it while it is the default Centre).
+                  if (const Rgb* table = LookupClassColour(cls); table != nullptr) {
+                    const Rgb turned = Chromaticity(RotateHue(*table, ClassHueFor(cls, *table)));
+                    const Rgb tint = Saturate(turned, config.saturation * ClassSaturationFor(cls, turned));
+                    const float peak = std::max({tint.r, tint.g, tint.b, 1e-6f});
+                    const auto encode = [peak](float v) { return std::pow(std::clamp(v / peak, 0.f, 1.f), 1.f / 2.2f); };
+                    ImGui::ColorButton("##swatch", ImVec4(encode(tint.r), encode(tint.g), encode(tint.b), 1.f),
+                                       ImGuiColorEditFlags_NoTooltip, ImVec2(60.f, 0.f));
+                  }
+                  ImGui::TableNextColumn();
+                  // Centre is left alone: it does nothing once Compress is back at 0.
+                  if (ImGui::SmallButton("Reset")) {
+                    reset(cls, "hue", &class_hue, 0.f);
+                    reset(cls, "hue_compress", &class_hue_compress, 0.f);
+                    reset(cls, "saturation", &class_saturation, 1.f);
+                    reset(cls, "min_saturation", &class_min_saturation, 0.f);
+                    reset(cls, "max_saturation", &class_max_saturation, 1.f);
+                  }
+                  ImGui::PopID();
+                }
+                ImGui::EndTable();
+              }
+              // Saved automatically once no slider is held: a drag is written when
+              // it is let go, a typed value (Ctrl+click) when it is entered, a Reset
+              // at once. Why (15 Nov, owner): a manual Save button lost an hour of
+              // tuning when the game was closed without pressing it.
+              if (class_save_failed) {
+                ImGui::TextColored(ImVec4(1.f, 0.4f, 0.3f, 1.f),
+                                   "Could not write renodx-starlight.ini (is it open elsewhere or read-only?). "
+                                   "Changes are kept here; move any slider to try again.");
+              } else if (!class_tuned_keys.empty() && !ImGui::IsAnyItemActive()) {
+                for (const std::string& key : class_tuned_keys) {
+                  const size_t dot = key.rfind('.');
+                  const std::string cls = key.substr(0, dot), field = key.substr(dot + 1);
+                  const std::map<std::string, float>& values = field == "hue"            ? class_hue
+                                                               : field == "hue_center"     ? class_hue_center
+                                                               : field == "hue_compress"   ? class_hue_compress
+                                                               : field == "saturation"     ? class_saturation
+                                                               : field == "min_saturation" ? class_min_saturation
+                                                                                           : class_max_saturation;
+                  std::ostringstream v;
+                  // a marked key always has the class's own entry (knob and reset set it)
+                  v << std::fixed << std::setprecision(field == "hue" || field == "hue_center" ? 1 : 2) << values.at(cls);
+                  to_save[key] = v.str();
+                }
+                class_tuned_keys.clear();
+              }
+            }
+            if (to_save.empty()) return false;
+            std::vector<std::string> saving;  // the keys, put back if the write fails
+            for (const auto& [key, value] : to_save) saving.push_back(key);
+            // Rewrite the file line by line: a key already in it gets its new
+            // value in place (its comment kept), the rest are appended, so the
+            // owner's comments and layout survive. Written to a temporary file
+            // first, so a failed write cannot leave half an ini.
+            std::ifstream in(table_path, std::ios::binary);
+            std::vector<std::string> lines;
+            for (std::string line; std::getline(in, line);) lines.push_back(line);
+            in.close();
+            const bool crlf = !lines.empty() && lines.front().ends_with('\r');
+            for (std::string& line : lines) {
+              const size_t hash = line.find_first_of("#;"), eq = line.find('=');
+              if (eq == std::string::npos || eq > hash) continue;
+              std::string key = line.substr(0, eq);
+              key.erase(0, key.find_first_not_of(" \t"));
+              key.erase(key.find_last_not_of(" \t") + 1);
+              const auto it = to_save.find(key);
+              if (it == to_save.end()) continue;
+              std::string comment = hash != std::string::npos ? "  " + line.substr(hash) : std::string(crlf ? "\r" : "");
+              line = key + " = " + it->second + comment;
+              to_save.erase(it);
+            }
+            if (!to_save.empty()) {
+              // every save may append keys: the heading goes in once, the keys after it at the end
+              const std::string heading = "# Set with the dev build's class tuning sliders";
+              if (std::none_of(lines.begin(), lines.end(), [&](const std::string& line) { return line.starts_with(heading); })) {
+                lines.push_back(crlf ? "\r" : "");
+                lines.push_back(heading + (crlf ? "\r" : ""));
+              }
+              for (const auto& [key, value] : to_save) lines.push_back(key + " = " + value + (crlf ? "\r" : ""));
+            }
+            std::filesystem::path temp = table_path;
+            temp += ".tmp";
+            bool written = false;
+            {
+              std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+              for (const std::string& line : lines) out << line << '\n';
+              written = static_cast<bool>(out);
+            }
+            std::error_code ec;
+            if (written) std::filesystem::rename(temp, table_path, ec);
+            if (written && !ec) {
+              reshade::log::message(reshade::log::level::info, "starlight: class tuning saved to renodx-starlight.ini");
+            } else {
+              reshade::log::message(reshade::log::level::warning, "starlight: could not save class tuning to renodx-starlight.ini");
+              StateLock lock;
+              class_tuned_keys.insert(saving.begin(), saving.end());
+              class_save_failed = true;
+            }
+            return false;
+          },
+      },
+#endif
       new Setting{
           .value_type = SettingValueType::CUSTOM,
           .section = "Starlight",
